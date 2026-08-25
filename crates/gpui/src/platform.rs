@@ -2076,10 +2076,59 @@ pub enum WindowBackgroundAppearance {
     ///
     /// Not always supported.
     Blurred,
+    /// A platform-native backdrop intended for persistent navigation sidebars.
+    ///
+    /// Unsupported platforms resolve this to [`WindowBackgroundAppearance::Opaque`].
+    Sidebar,
     /// The Mica backdrop material, supported on Windows 11.
     MicaBackdrop,
     /// The Mica Alt backdrop material, supported on Windows 11.
     MicaAltBackdrop,
+}
+
+impl WindowBackgroundAppearance {
+    /// Resolves a requested appearance against the platform capabilities.
+    pub const fn effective(self, sidebar_supported: bool) -> Self {
+        match (self, sidebar_supported) {
+            (Self::Sidebar, false) => Self::Opaque,
+            (appearance, _) => appearance,
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_background_appearance_tests {
+    use super::WindowBackgroundAppearance;
+
+    #[test]
+    fn unsupported_sidebar_falls_back_to_opaque() {
+        assert_eq!(
+            WindowBackgroundAppearance::Sidebar.effective(false),
+            WindowBackgroundAppearance::Opaque
+        );
+    }
+
+    #[test]
+    fn supported_sidebar_remains_native() {
+        assert_eq!(
+            WindowBackgroundAppearance::Sidebar.effective(true),
+            WindowBackgroundAppearance::Sidebar
+        );
+    }
+
+    #[test]
+    fn non_sidebar_appearances_are_unchanged() {
+        for appearance in [
+            WindowBackgroundAppearance::Opaque,
+            WindowBackgroundAppearance::Transparent,
+            WindowBackgroundAppearance::Blurred,
+            WindowBackgroundAppearance::MicaBackdrop,
+            WindowBackgroundAppearance::MicaAltBackdrop,
+        ] {
+            assert_eq!(appearance.effective(false), appearance);
+            assert_eq!(appearance.effective(true), appearance);
+        }
+    }
 }
 
 /// The text rendering mode to use for drawing glyphs.

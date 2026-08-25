@@ -1582,6 +1582,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        let background_appearance = background_appearance.effective(false);
         let mut state = self.0.state.borrow_mut();
         state.background_appearance = background_appearance;
         let transparent = state.is_transparent();

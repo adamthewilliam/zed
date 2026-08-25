@@ -1610,6 +1610,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        let background_appearance = background_appearance.effective(false);
         let mut state = self.borrow_mut();
         state.background_appearance = background_appearance;
         update_window(state);

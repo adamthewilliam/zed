@@ -878,6 +878,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        let background_appearance = background_appearance.effective(false);
         self.state.background_appearance.set(background_appearance);
         let hwnd = self.0.hwnd;
 

@@ -49,10 +49,14 @@ use objc::{
     runtime::{BOOL, Class, NO, Object, Protocol, Sel, YES},
     sel, sel_impl,
 };
-use objc2::{rc::Retained, runtime::AnyObject as Objc2Object};
+use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject as Objc2Object};
 use objc2_app_kit::{
-    NSBeep, NSButton as Objc2NSButton, NSView as Objc2NSView, NSWindow as Objc2NSWindow,
-    NSWindowButton as Objc2NSWindowButton,
+    NSAutoresizingMaskOptions as Objc2NSAutoresizingMaskOptions, NSBeep, NSButton as Objc2NSButton,
+    NSView as Objc2NSView, NSVisualEffectBlendingMode as Objc2NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial as Objc2NSVisualEffectMaterial,
+    NSVisualEffectState as Objc2NSVisualEffectState, NSVisualEffectView as Objc2NSVisualEffectView,
+    NSWindow as Objc2NSWindow, NSWindowButton as Objc2NSWindowButton,
+    NSWindowOrderingMode as Objc2NSWindowOrderingMode,
 };
 use objc2_foundation::{NSPoint as Objc2NSPoint, NSRect as Objc2NSRect};
 use parking_lot::Mutex;
@@ -497,13 +501,76 @@ struct TrafficLightButtons {
     zoom: Retained<Objc2NSButton>,
 }
 
+enum BackgroundEffect {
+    Blurred(id),
+    Sidebar(Retained<Objc2NSVisualEffectView>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundEffectKind {
+    Blurred,
+    Sidebar,
+}
+
+fn background_effect_kind(appearance: WindowBackgroundAppearance) -> Option<BackgroundEffectKind> {
+    match appearance {
+        WindowBackgroundAppearance::Blurred => Some(BackgroundEffectKind::Blurred),
+        WindowBackgroundAppearance::Sidebar => Some(BackgroundEffectKind::Sidebar),
+        _ => None,
+    }
+}
+
+fn should_replace_background_effect(
+    current: Option<BackgroundEffectKind>,
+    requested: WindowBackgroundAppearance,
+) -> bool {
+    current != background_effect_kind(requested)
+}
+
+fn resolve_sidebar_installation(
+    appearance: WindowBackgroundAppearance,
+    installed: bool,
+) -> WindowBackgroundAppearance {
+    if appearance == WindowBackgroundAppearance::Sidebar && !installed {
+        WindowBackgroundAppearance::Opaque
+    } else {
+        appearance
+    }
+}
+
+fn install_sidebar_effect(native_window: id) -> Option<Retained<Objc2NSVisualEffectView>> {
+    let main_thread = MainThreadMarker::new()?;
+    unsafe {
+        let content_view = &*native_window.contentView().cast::<Objc2NSView>();
+        let Some(effect_view): Option<Retained<Objc2NSVisualEffectView>> = objc2::msg_send![
+            main_thread.alloc::<Objc2NSVisualEffectView>(),
+            initWithFrame: content_view.bounds()
+        ] else {
+            return None;
+        };
+        effect_view.setMaterial(Objc2NSVisualEffectMaterial::Sidebar);
+        effect_view.setBlendingMode(Objc2NSVisualEffectBlendingMode::BehindWindow);
+        effect_view.setState(Objc2NSVisualEffectState::FollowsWindowActiveState);
+        effect_view.setAutoresizingMask(
+            Objc2NSAutoresizingMaskOptions::ViewWidthSizable
+                | Objc2NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        content_view.addSubview_positioned_relativeTo(
+            &effect_view,
+            Objc2NSWindowOrderingMode::Below,
+            None,
+        );
+        Some(effect_view)
+    }
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     native_window: id,
     native_view: NonNull<Object>,
-    blurred_view: Option<id>,
+    background_effect: Option<BackgroundEffect>,
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
@@ -899,7 +966,7 @@ impl MacWindow {
                 background_executor,
                 native_window,
                 native_view: NonNull::new_unchecked(native_view),
-                blurred_view: None,
+                background_effect: None,
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
@@ -1536,9 +1603,10 @@ impl PlatformWindow for MacWindow {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut this = self.0.as_ref().lock();
-        this.background_appearance = background_appearance;
+        let effective_appearance = background_appearance.effective(true);
+        this.background_appearance = effective_appearance;
 
-        let opaque = background_appearance == WindowBackgroundAppearance::Opaque;
+        let opaque = effective_appearance == WindowBackgroundAppearance::Opaque;
         this.renderer.update_transparency(!opaque);
 
         unsafe {
@@ -1551,12 +1619,27 @@ impl PlatformWindow for MacWindow {
             };
             this.native_window.setBackgroundColor_(background_color);
 
-            if background_appearance != WindowBackgroundAppearance::Blurred {
-                if let Some(blur_view) = this.blurred_view {
-                    NSView::removeFromSuperview(blur_view);
-                    this.blurred_view = None;
+            let current_effect_kind = match &this.background_effect {
+                Some(BackgroundEffect::Blurred(_)) => Some(BackgroundEffectKind::Blurred),
+                Some(BackgroundEffect::Sidebar(_)) => Some(BackgroundEffectKind::Sidebar),
+                None => None,
+            };
+            if should_replace_background_effect(current_effect_kind, effective_appearance) {
+                if let Some(effect) = this.background_effect.take() {
+                    match effect {
+                        BackgroundEffect::Blurred(blur_view) => {
+                            NSView::removeFromSuperview(blur_view);
+                        }
+                        BackgroundEffect::Sidebar(effect_view) => {
+                            effect_view.removeFromSuperview();
+                        }
+                    }
                 }
-            } else if this.blurred_view.is_none() {
+            }
+
+            if effective_appearance == WindowBackgroundAppearance::Blurred
+                && this.background_effect.is_none()
+            {
                 let content_view = this.native_window.contentView();
                 let frame = NSView::bounds(content_view);
                 let mut blur_view: id = msg_send![BLURRED_VIEW_CLASS, alloc];
@@ -1569,7 +1652,23 @@ impl PlatformWindow for MacWindow {
                     positioned: NSWindowOrderingMode::NSWindowBelow
                     relativeTo: nil
                 ];
-                this.blurred_view = Some(blur_view.autorelease());
+                this.background_effect = Some(BackgroundEffect::Blurred(blur_view.autorelease()));
+            }
+
+            if effective_appearance == WindowBackgroundAppearance::Sidebar
+                && this.background_effect.is_none()
+            {
+                let Some(effect_view) = install_sidebar_effect(this.native_window) else {
+                    this.background_appearance =
+                        resolve_sidebar_installation(effective_appearance, false);
+                    this.renderer.update_transparency(false);
+                    this.native_window.setOpaque_(YES);
+                    let background_color =
+                        NSColor::colorWithSRGBRed_green_blue_alpha_(nil, 0f64, 0f64, 0f64, 1f64);
+                    this.native_window.setBackgroundColor_(background_color);
+                    return;
+                };
+                this.background_effect = Some(BackgroundEffect::Sidebar(effect_view));
             }
         }
     }
@@ -3420,5 +3519,57 @@ mod tests {
     #[test]
     fn display_id_for_screen_returns_none_for_null_screen() {
         assert_eq!(display_id_for_screen(nil), None);
+    }
+
+    #[test]
+    fn background_effect_transitions_replace_the_single_effect_slot() {
+        let requests = [
+            WindowBackgroundAppearance::Opaque,
+            WindowBackgroundAppearance::Sidebar,
+            WindowBackgroundAppearance::Blurred,
+            WindowBackgroundAppearance::Opaque,
+        ];
+        let mut current = None;
+
+        for request in requests {
+            if should_replace_background_effect(current, request) {
+                current = background_effect_kind(request);
+            }
+        }
+
+        assert_eq!(current, None);
+    }
+
+    #[test]
+    fn repeated_sidebar_requests_install_one_effect() {
+        let mut current = None;
+        let mut replacements = 0;
+
+        for _ in 0..3 {
+            let request = WindowBackgroundAppearance::Sidebar;
+            if should_replace_background_effect(current, request) {
+                replacements += 1;
+                current = background_effect_kind(request);
+            }
+        }
+
+        assert_eq!(replacements, 1);
+        assert_eq!(current, Some(BackgroundEffectKind::Sidebar));
+    }
+
+    #[test]
+    fn failed_sidebar_installation_falls_back_to_opaque() {
+        assert_eq!(
+            resolve_sidebar_installation(WindowBackgroundAppearance::Sidebar, false),
+            WindowBackgroundAppearance::Opaque
+        );
+        assert_eq!(
+            resolve_sidebar_installation(WindowBackgroundAppearance::Sidebar, true),
+            WindowBackgroundAppearance::Sidebar
+        );
+        assert_eq!(
+            resolve_sidebar_installation(WindowBackgroundAppearance::Blurred, false),
+            WindowBackgroundAppearance::Blurred
+        );
     }
 }

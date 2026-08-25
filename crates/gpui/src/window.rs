@@ -2620,6 +2620,14 @@ impl Window {
             .set_background_appearance(background_appearance);
     }
 
+    /// Returns the effective background appearance selected by the platform.
+    ///
+    /// This may differ from the requested appearance when the platform does not
+    /// support a semantic backdrop, such as [`WindowBackgroundAppearance::Sidebar`].
+    pub fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.platform_window.background_appearance()
+    }
+
     /// Mark the window as dirty at the platform level.
     pub fn set_window_edited(&mut self, edited: bool) {
         self.platform_window.set_edited(edited);
